@@ -1,0 +1,281 @@
+# TEPIXKI · compila el cliente Windows x64 con marca, sobre el motor RustDesk 1.5.1 (AGPL-3.0).
+# Receta: .github/workflows/flutter-build.yml de rustdesk@1.5.1 (job build-for-windows-flutter, solo x86_64)
+#         + pasos de empaquetado de rdgen (generator-windows.yml). SOLO manual: nada corre solo.
+# Secretos del repo (nunca en el código): TEPIXKI_HOST, TEPIXKI_SERVER_KEY, TEPIXKI_INICIADOR (solo variante técnico).
+# 25-nov «SOLO RECIBIR»: una corrida produce DOS instaladores en paralelo (matriz): cliente (público, solo recibir) y
+# tecnico (completo, NO público). El puente Flutter-Rust se genera una sola vez.
+# Costo: corre en runner Windows de un repo privado → consume cupo de Actions. Referencia upstream 33–82 min.
+name: Compilar cliente TEPIXKI (Windows x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      msi:
+        description: "Construir también el .msi (más minutos)"
+        type: boolean
+        default: false
+      variantes:
+        description: "Qué instaladores compilar"
+        type: choice
+        options: [ambas, cliente, tecnico]
+        default: ambas
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compilar-windows
+  cancel-in-progress: false
+
+env:
+  MOTOR_TAG: "1.5.1"
+  VERSION: "1.5.1"
+  RUST_VERSION: "1.75"
+  LLVM_VERSION: "15.0.6"
+  FLUTTER_VERSION: "3.24.5"
+  BRIDGE_FLUTTER_VERSION: "3.22.3"
+  CARGO_EXPAND_VERSION: "1.0.95"
+  FLUTTER_RUST_BRIDGE_VERSION: "1.80.1"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+  # Windows usa cp1252 en la consola: sin esto, Python truena al imprimir «←» u otros caracteres (corrida 43109564345).
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
+jobs:
+  puente:
+    name: Puente Flutter-Rust (Linux)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Motor RustDesk ${{ env.MOTOR_TAG }}
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ env.MOTOR_TAG }}
+          submodules: recursive
+
+      - name: Prerrequisitos
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang cmake curl gcc git g++ libclang-dev libgtk-3-dev llvm-dev nasm ninja-build pkg-config wget
+
+      - name: Rust ${{ env.RUST_VERSION }}
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-unknown-linux-gnu
+          components: "rustfmt"
+
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          prefix-key: bridge-ubuntu-22.04
+
+      - name: Flutter ${{ env.BRIDGE_FLUTTER_VERSION }}
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.BRIDGE_FLUTTER_VERSION }}
+          cache: true
+
+      - name: Generar puente
+        shell: bash
+        run: |
+          cargo install cargo-expand --version ${{ env.CARGO_EXPAND_VERSION }} --locked
+          cargo install flutter_rust_bridge_codegen --version ${{ env.FLUTTER_RUST_BRIDGE_VERSION }} --features "uuid" --locked
+          sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+          pushd flutter && flutter pub get && popd
+          ~/.cargo/bin/flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
+
+      - name: Subir puente
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: puente
+          retention-days: 1
+          path: |
+            ./src/bridge_generated.rs
+            ./src/bridge_generated.io.rs
+            ./flutter/lib/generated_bridge.dart
+            ./flutter/lib/generated_bridge.freezed.dart
+
+  windows:
+    name: TEPIXKI Windows x64 (${{ matrix.variante }})
+    needs: [puente]
+    runs-on: windows-2022
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        variante: ${{ fromJSON(inputs.variantes == 'cliente' && '["cliente"]' || inputs.variantes == 'tecnico' && '["tecnico"]' || '["cliente","tecnico"]') }}
+    env:
+      APP: ${{ matrix.variante == 'tecnico' && 'TEPIXKI-Tecnico' || 'TEPIXKI' }}
+    defaults:
+      run:
+        working-directory: rustdesk
+    steps:
+      - name: Variables de caché de Actions (vcpkg)
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Este repo (parche + íconos)
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          path: tpx
+
+      - name: Motor RustDesk ${{ env.MOTOR_TAG }}
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ env.MOTOR_TAG }}
+          submodules: recursive
+          path: rustdesk
+
+      - name: Aplicar marca TEPIXKI
+        shell: bash
+        env:
+          TEPIXKI_HOST: ${{ secrets.TEPIXKI_HOST }}
+          TEPIXKI_SERVER_KEY: ${{ secrets.TEPIXKI_SERVER_KEY }}
+          TEPIXKI_INICIADOR: ${{ matrix.variante == 'tecnico' && secrets.TEPIXKI_INICIADOR || '' }}
+          TEPIXKI_VARIANTE: ${{ matrix.variante }}
+        run: |
+          set -euo pipefail
+          [ -n "${TEPIXKI_HOST:-}" ] || { echo "ERROR: falta el secreto TEPIXKI_HOST"; exit 2; }
+          [ -n "${TEPIXKI_SERVER_KEY:-}" ] || { echo "ERROR: falta el secreto TEPIXKI_SERVER_KEY"; exit 2; }
+          if [ "$TEPIXKI_VARIANTE" = tecnico ]; then [ -n "${TEPIXKI_INICIADOR:-}" ] || { echo "ERROR: falta el secreto TEPIXKI_INICIADOR"; exit 2; }; fi
+          python3 -I ../tpx/marca/aplicar_marca.py . ../tpx/marca/icono | tee ../parche.log
+          grep -q '^PARCHES=' ../parche.log
+
+      - name: Restaurar puente
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: puente
+          path: ./rustdesk
+
+      - name: LLVM ${{ env.LLVM_VERSION }}
+        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Flutter ${{ env.FLUTTER_VERSION }}
+        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+
+      - name: Motor Flutter de RustDesk (issue flutter#155685)
+        run: |
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+          mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+
+      - name: Parche de Flutter (dropdown)
+        shell: bash
+        run: |
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
+          cd $(dirname $(dirname $(which flutter)))
+          git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+
+      - name: Rust ${{ env.RUST_VERSION }}
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+          components: "rustfmt"
+
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          prefix-key: windows-2022
+          workspaces: rustdesk
+
+      - name: vcpkg con caché binaria
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Dependencias vcpkg
+        shell: bash
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        run: |
+          if ! $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do echo "$_1:"; cat "$_1"; echo; done
+            exit 1
+          fi
+
+      - name: Compilar
+        run: |
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          if ($LASTEXITCODE -ne 0) { throw "build.py salió con $LASTEXITCODE" }
+          mv ./flutter/build/windows/x64/runner/Release ./dist
+          mv ./dist/rustdesk.exe ./dist/${{ env.APP }}.exe
+          # Pantalla virtual (igual que upstream). El controlador de impresora se OMITE a propósito:
+          # se registra en Windows como «RustDesk Printer» y rompería la marca.
+          Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
+          Expand-Archive usbmmidd_v2.zip -DestinationPath .
+          Remove-Item -Path usbmmidd_v2\Win32 -Recurse
+          Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat"
+          mv -Force .\usbmmidd_v2 ./dist
+
+      - name: Revisar metadatos del .exe
+        run: |
+          $v = (Get-Item ./dist/${{ env.APP }}.exe).VersionInfo
+          $v | Format-List ProductName, FileDescription, InternalName, OriginalFilename, LegalCopyright, ProductVersion
+          if ("$($v.ProductName) $($v.FileDescription) $($v.InternalName) $($v.OriginalFilename) $($v.CompanyName) $($v.LegalCopyright)" -match 'Purslane|ustDesk') {
+            throw "El .exe todavía dice RustDesk/Purslane en sus metadatos"
+          }
+
+      - name: Autoextraíble (instalador .exe)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -i '/dpiAware/d' res/manifest.xml
+          pushd ./libs/portable
+          pip3 install -r requirements.txt
+          python3 ./generate.py -f ../../dist/ -o . -e "../../dist/${APP}.exe"
+          popd
+          mkdir -p ../salida
+          mv ./target/release/rustdesk-portable-packer.exe "../salida/${APP}-${VERSION}-x86_64.exe"
+
+      - name: Revisar metadatos del instalador (lo que ve el cliente al dar doble clic)
+        run: |
+          $f = Get-ChildItem ../salida/*.exe | Select-Object -First 1
+          $v = $f.VersionInfo
+          $v | Format-List ProductName, FileDescription, CompanyName, InternalName, OriginalFilename, LegalCopyright
+          if ("$($v.ProductName) $($v.FileDescription) $($v.CompanyName) $($v.LegalCopyright) $($v.OriginalFilename)" -match 'Purslane|ustDesk') {
+            throw "El instalador todavía dice RustDesk/Purslane en sus metadatos"
+          }
+
+      - name: MSI (opcional)
+        if: ${{ inputs.msi }}
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
+
+      - name: Construir MSI (opcional)
+        if: ${{ inputs.msi }}
+        run: |
+          pushd ./res/msi
+          python preprocess.py --app-name "${{ env.APP }}" --arp -d ../../dist
+          nuget restore msi.sln
+          msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
+          mv $msi.FullName ../../../salida/${{ env.APP }}-${{ env.VERSION }}-x86_64.msi
+          popd
+
+      - name: SHA256
+        shell: bash
+        working-directory: salida
+        run: sha256sum * | tee SHA256SUMS.txt
+
+      - name: Subir instalador ${{ matrix.variante }} (artefacto privado; técnico 1 día, cliente 7)
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: tepixki-windows-x64-${{ matrix.variante }}
+          retention-days: ${{ matrix.variante == 'tecnico' && 1 || 7 }}
+          if-no-files-found: error
+          path: ./salida

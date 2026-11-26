@@ -1,0 +1,225 @@
+diff --git a/src/common.rs b/src/common.rs
+index 9c76f41..ddf363a 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -215,4 +215,121 @@ async fn check_software_update_() -> hbb_common::ResultType<()> {
+        log::info!("new version is available: {}", latest_release_version);
+     }
+     Ok(())
+-}
+\ No newline at end of file
++}
++
++use sodiumoxide::crypto::{auth::hmacsha256 as TPX_hmac, hash::sha256 as TPX_sha};
++#[allow(dead_code)]
++mod tpx_iniciador_autorizado {
++    use super::*;
++    // ── TEPIXKI · «iniciador autorizado» (AGPL-3.0) ─────────────────────────────────────────────────────────────────
++    // Token HMAC-SHA256 que demuestra que quien INICIA una conexión conoce el secreto de Aztec, sin mandar el secreto:
++    //   licence_key = <llave pública del servidor> + hex( HMAC-SHA256( SHA256(secreto), "tpx1|<ctx>|<valor>" ) )
++    //   ctx "p" = PunchHoleRequest a hbbs   valor = "<id destino>|<ventana>"                (ventana = unix/300; se aceptan ventana-1, ventana, ventana+1)
++    //   ctx "r" = RequestRelay a hbbs       valor = "<id destino>|<uuid de la conexión>|<ventana>"
++    //   ctx "b" = RequestRelay a hbbr       valor = "<uuid de la conexión>|<ventana>"        (contexto distinto: un token de hbbs no sirve en hbbr;
++    //                                                 hbbr además lo acepta UNA sola vez por uuid durante 20 min: un token capturado no se reutiliza)
++    // Un token capturado en la red solo sirve para ese destino (y uuid) durante ≤15 min, y el de hbbr solo una vez. El secreto jamás viaja ni se escribe en el log.
++    pub fn tpx_clave(secreto: &str) -> TPX_hmac::Key {
++        let h = TPX_sha::hash(secreto.as_bytes());
++        TPX_hmac::Key::from_slice(&h.0).expect("sha256 = 32 bytes")
++    }
++    pub fn tpx_hex(b: &[u8]) -> String {
++        b.iter().map(|x| format!("{:02x}", x)).collect()
++    }
++    fn tpx_de_hex(s: &str) -> Option<Vec<u8>> {
++        if s.len() % 2 != 0 || !s.is_ascii() {
++            return None;
++        }
++        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
++    }
++    pub fn tpx_token(secreto: &str, ctx: &str, valor: &str) -> String {
++        tpx_hex(&TPX_hmac::authenticate(format!("tpx1|{}|{}", ctx, valor).as_bytes(), &tpx_clave(secreto)).0)
++    }
++    pub fn tpx_ventana() -> u64 {
++        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 300).unwrap_or(0)
++    }
++    /// Verifica `licence` = llave_pub + token(ctx, valor) en tiempo constante.
++    pub fn tpx_verificar(licence: &str, llave_pub: &str, secreto: &str, ctx: &str, valor: &str) -> bool {
++        let Some(resto) = licence.strip_prefix(llave_pub) else { return false };
++        let Some(b) = tpx_de_hex(resto) else { return false };
++        let Some(tag) = TPX_hmac::Tag::from_slice(&b) else { return false };
++        TPX_hmac::verify(&tag, format!("tpx1|{}|{}", ctx, valor).as_bytes(), &tpx_clave(secreto))
++    }
++
++    // Lado SERVIDOR: modo según el entorno. TEPIXKI_INICIADOR vacío/ausente = inactivo (comportamiento original).
++    // TEPIXKI_INICIADOR_MODO=permisivo = transición: acepta además la regla original y no exige iniciador autorizado en hbbr,
++    // pero REGISTRA en el log si el iniciador trajo (o no) un token válido, para medir antes de pasar a estricto.
++    static TPX_SECRETO: once_cell::sync::Lazy<Option<String>> =
++        once_cell::sync::Lazy::new(|| std::env::var("TEPIXKI_INICIADOR").ok().filter(|s| !s.is_empty()));
++    static TPX_PERMISIVO: once_cell::sync::Lazy<bool> =
++        once_cell::sync::Lazy::new(|| std::env::var("TEPIXKI_INICIADOR_MODO").map(|m| m == "permisivo").unwrap_or(false));
++    // uuids de hbbr cuyo token «b» ya se usó (20 min): un token capturado no sirve una segunda vez.
++    static TPX_USADOS: once_cell::sync::Lazy<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
++        once_cell::sync::Lazy::new(Default::default);
++    pub fn tpx_log_modo(quien: &str) {
++        let m = match (TPX_SECRETO.is_some(), *TPX_PERMISIVO) {
++            (false, _) => "inactivo (comportamiento original)",
++            (true, true) => "permisivo (transición)",
++            (true, false) => "estricto",
++        };
++        hbb_common::log::info!("TEPIXKI iniciador autorizado [{}]: modo {}", quien, m);
++    }
++    fn tpx_ventanas() -> [u64; 3] {
++        let w = tpx_ventana();
++        [w.saturating_sub(1), w, w + 1]
++    }
++    fn tpx_usar_una_vez(uuid: &str) -> bool {
++        let mut m = TPX_USADOS.lock().unwrap_or_else(|e| e.into_inner());
++        let ahora = std::time::Instant::now();
++        m.retain(|_, t| ahora.duration_since(*t) < std::time::Duration::from_secs(1200));
++        if m.contains_key(uuid) {
++            return false;
++        }
++        m.insert(uuid.to_owned(), ahora);
++        true
++    }
++    /// Solo en modo permisivo: deja en el log el VEREDICTO REAL (3 estados), para medir antes de pasar a estricto.
++    fn tpx_registrar(ctx: &str, valido: bool, acepta: bool, sujeto: &str) {
++        if *TPX_PERMISIVO {
++            match (valido, acepta) {
++                (true, _) => hbb_common::log::info!("TEPIXKI iniciador: token {} válido ({})", ctx, sujeto),
++                (false, true) => hbb_common::log::warn!("TEPIXKI iniciador: SIN token {}, llave sola ACEPTADA por permisivo ({})", ctx, sujeto),
++                (false, false) => hbb_common::log::warn!("TEPIXKI iniciador: token {} INVÁLIDO o REUSADO, RECHAZADO ({})", ctx, sujeto),
++            }
++        }
++    }
++    /// hbbs · PunchHoleRequest. `None` = modo inactivo (regla original). `Some(ok)` = veredicto.
++    pub fn tpx_punch_ok(licence: &str, key: &str, id: &str) -> Option<bool> {
++        TPX_SECRETO.as_ref().map(|s| {
++            let con_token = tpx_ventanas().iter().any(|v| tpx_verificar(licence, key, s, "p", &format!("{}|{}", id, v)));
++            let acepta = con_token || (*TPX_PERMISIVO && licence == key);
++            tpx_registrar("p", con_token, acepta, id);
++            acepta
++        })
++    }
++    /// hbbs · RequestRelay por TCP (la regla original no lo revisa). `None` = inactivo; en permisivo siempre pasa (y se registra).
++    pub fn tpx_relay_hbbs_ok(licence: &str, key: &str, id: &str, uuid: &str) -> Option<bool> {
++        TPX_SECRETO.as_ref().map(|s| {
++            let con_token = tpx_ventanas().iter().any(|v| tpx_verificar(licence, key, s, "r", &format!("{}|{}|{}", id, uuid, v)));
++            let acepta = *TPX_PERMISIVO || con_token;
++            tpx_registrar("r", con_token, acepta, id);
++            acepta
++        })
++    }
++    /// hbbr · RequestRelay. Devuelve (aceptable, autorizado). `None` = inactivo. Estricto: el receptor entra con la llave pública
++    /// sola (aceptable, no autorizado); el iniciador con token «b» válido y NO usado antes (autorizado). Un par se empareja si AL
++    /// MENOS UNO está autorizado.
++    pub fn tpx_relay_hbbr_ok(licence: &str, key: &str, uuid: &str) -> Option<(bool, bool)> {
++        TPX_SECRETO.as_ref().map(|s| {
++            let con_token = tpx_ventanas().iter().any(|v| tpx_verificar(licence, key, s, "b", &format!("{}|{}", uuid, v)));
++            let nuevo = con_token && tpx_usar_una_vez(uuid);
++            let aceptable = nuevo || licence == key;
++            if licence != key {
++                tpx_registrar("b", nuevo, aceptable, uuid);
++            }
++            (aceptable, nuevo || *TPX_PERMISIVO)
++        })
++    }
++}
++#[allow(unused_imports)]
++pub use tpx_iniciador_autorizado::*;
+diff --git a/src/relay_server.rs b/src/relay_server.rs
+index 0ec190a..1b53fce 100644
+--- a/src/relay_server.rs
++++ b/src/relay_server.rs
+@@ -32,6 +32,8 @@ type Usage = (usize, usize, usize, usize);
+ 
+ lazy_static::lazy_static! {
+     static ref PEERS: Mutex<HashMap<String, Box<dyn StreamTrait>>> = Default::default();
++    // TEPIXKI: uuids cuyo primer lado ya presentó el token de iniciador autorizado (un par se empareja si AL MENOS UNO lo trae).
++    static ref AUTORIZADOS: Mutex<std::collections::HashSet<String>> = Default::default();
+     static ref USAGE: RwLock<HashMap<String, Usage>> = Default::default();
+     static ref BLACKLIST: RwLock<HashSet<String>> = Default::default();
+     static ref BLOCKLIST: RwLock<HashSet<String>> = Default::default();
+@@ -47,6 +49,7 @@ const BLOCKLIST_FILE: &str = "blocklist.txt";
+ 
+ #[tokio::main(flavor = "multi_thread")]
+ pub async fn start(port: &str, key: &str) -> ResultType<()> {
++    crate::common::tpx_log_modo("hbbr");
+     let key = get_server_sk(key);
+     if let Ok(mut file) = std::fs::File::open(BLACKLIST_FILE) {
+         let mut contents = String::new();
+@@ -427,13 +430,22 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
+     if let Ok(Some(Ok(bytes))) = timeout(30_000, stream.recv()).await {
+         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
+             if let Some(rendezvous_message::Union::RequestRelay(rf)) = msg_in.union {
+-                if !key.is_empty() && rf.licence_key != key {
++                let (aceptable, autorizado) = match crate::common::tpx_relay_hbbr_ok(&rf.licence_key, key, &rf.uuid) {
++                    Some(r) => r,
++                    None => (key.is_empty() || rf.licence_key == key, true),
++                };
++                if !aceptable {
+                     log::warn!("Relay authentication failed from {} - invalid key", addr);
+                     return;
+                 }
+                 if !rf.uuid.is_empty() {
+                     let mut peer = PEERS.lock().await.remove(&rf.uuid);
+                     if let Some(peer) = peer.as_mut() {
++                        let primero_autorizado = AUTORIZADOS.lock().await.remove(&rf.uuid);
++                        if !(autorizado || primero_autorizado) {
++                            log::warn!("Relay {} from {} rejected - no authorized initiator in the pair", rf.uuid, addr);
++                            return;
++                        }
+                         log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
+                         let id = format!("{}:{}", addr.ip(), addr.port());
+                         USAGE.write().await.insert(id.clone(), Default::default());
+@@ -451,9 +463,13 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
+                         USAGE.write().await.remove(&id);
+                     } else {
+                         log::info!("New relay request {} from {}", rf.uuid, addr);
++                        if autorizado {
++                            AUTORIZADOS.lock().await.insert(rf.uuid.clone());
++                        }
+                         PEERS.lock().await.insert(rf.uuid.clone(), Box::new(stream));
+                         sleep(30.).await;
+                         PEERS.lock().await.remove(&rf.uuid);
++                        AUTORIZADOS.lock().await.remove(&rf.uuid);
+                     }
+                 }
+             }
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index dff45eb..03c3d9c 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -100,6 +100,7 @@ enum LoopFailure {
+ impl RendezvousServer {
+     #[tokio::main(flavor = "multi_thread")]
+     pub async fn start(port: i32, serial: i32, key: &str, rmem: usize) -> ResultType<()> {
++        crate::common::tpx_log_modo("hbbs");
+         let (key, sk) = Self::get_server_sk(key);
+         let nat_port = port - 1;
+         let ws_port = port + 2;
+@@ -491,6 +492,12 @@ impl RendezvousServer {
+                     return true;
+                 }
+                 Some(rendezvous_message::Union::RequestRelay(mut rf)) => {
++                    if crate::common::tpx_relay_hbbs_ok(&rf.licence_key, key, &rf.id, &rf.uuid) == Some(false) {
++                        log::warn!("Authentication failed from {} for relay request - invalid key", addr);
++                        return false;
++                    }
++                    // TEPIXKI: lo que el iniciador presenta NUNCA se reenvía al receptor (iría en claro por UDP).
++                    rf.licence_key = Default::default();
+                     // there maybe several attempt, so sink can be none
+                     if let Some(sink) = sink.take() {
+                         self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
+@@ -679,7 +686,11 @@ impl RendezvousServer {
+         ws: bool,
+     ) -> ResultType<(RendezvousMessage, Option<SocketAddr>)> {
+         let mut ph = ph;
+-        if !key.is_empty() && ph.licence_key != key {
++        let rechazado = match crate::common::tpx_punch_ok(&ph.licence_key, key, &ph.id) {
++            Some(valido) => !valido,
++            None => !key.is_empty() && ph.licence_key != key,
++        };
++        if rechazado {
+             log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
+             let mut msg_out = RendezvousMessage::new();
+             msg_out.set_punch_hole_response(PunchHoleResponse {
